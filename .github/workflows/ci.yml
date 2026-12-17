@@ -7,9 +7,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install 1.87 --profile minimal
-      - run: cargo +1.87 test --locked
-      - run: docker build -t codesort:ci .
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable test --locked
+      - run: docker build --pull -t codesort:ci .
       - name: Container discovery, diff, write, ownership and idempotence
         run: |
           set -eu

@@ -7,7 +7,7 @@ Debian / Ubuntu 向けの構造的コードソーター。Rust と Tree-sitter �
 リポジトリのルートで一度ビルドします。ホスト側の Rust は不要です。
 
 ```sh
-docker build -t codesort:local .
+docker build --pull -t codesort:local .
 ```
 
 整理したいプロジェクトのルートに移動します。初回は `--list-files` と `--diff` を使い、Git差分とプロジェクトのテストを確認してください。
@@ -60,12 +60,48 @@ docker run --rm --network none --user "$(id -u):$(id -g)" \
 
 開発コンテナに組み込む場合は、同じアーキテクチャと互換性のある glibc を持つ Debian / Ubuntu ベースに `COPY --from=codesort:local /usr/local/bin/codesort /usr/local/bin/codesort` でコピーできます。ビルダーからローカルイメージが見えない場合は、同じビルド内にコピー元ステージを置いてください。Docker ソケットのマウントは不要です。
 
+## サンプル
+
+### 呼び出し元の関数を先に並べる
+
+`demo.py` に次のコードを書き、初回は `--diff` で確認します。
+
+```python
+def a_helper():
+    return 42
+
+def z_start():
+    return a_helper()
+```
+
+```sh
+docker run --rm --network none --user "$(id -u):$(id -g)" \
+  --mount "type=bind,src=$PWD,dst=/workspace" \
+  codesort:local --diff demo.py
+```
+
+変更後は次の順番です。名前順なら `a_helper` が先ですが、この例では呼び出し元の `z_start` が先に来ます。保存するには `--diff` を外してください。
+
+```python
+def z_start():
+    return a_helper()
+
+def a_helper():
+    return 42
+```
+
+### リストは明示したときだけ並べ替える
+
+`values.py` の `value = [10, 2, 1]` は通常の実行では変わりません。上の Docker コマンドの最後の行を `codesort:local --diff --sequences values.py` に替えると、`value = [1, 2, 10]` への差分が出ます。値の順序に意味があるリストには `--sequences` を使わないでください。
+
 ## 初期版の範囲と注意
 
 - 対応する宣言を関連グループにまとめ、参照元から参照先へ並べます。循環参照はまとめ、同順位の候補は名前で順序を決めます。実行文、コメントや属性が付いた宣言、評価順が問題になる構文などは移動を抑制します。
-- 順序が観測できる Python 辞書・TypeScript オブジェクトのキー、Rust 構造体の定義順は保持します。任意のマクロ、型推論、動的参照、すべてのクラス・リテラル構文は対象外です。
+- 順序が観測できる Python 辞書・TypeScript オブジェクトのキー、Rust 構造体の定義順は保持します。任意のマクロの展開・型推論・動的参照の解決は対象外です。クラスやリテラルは、対応している形式に限って処理します。
 - Cargo / npm ワークスペース、Python の一般構成、TypeScript のローカル設定、Git の無視設定などを手掛かりに探索します。外部コード・生成物ではないことを完全に判定する機能や全ビルドバックエンドとの互換性はありません。設定や依存パッケージは実行しません。
 - AST からファイル全体を再生成せず、元のバイト範囲を使って移動し、再パース後に置換します。構文が正しいことは意味の同一性を保証しません。リフレクションや動的な依存を使うコードでは特に差分とテストを確認してください。
 - ファイルは一時ファイル経由で置換します。編集と同時に別のプログラムが同じ対象を書き換えない状態で使ってください。
 
-開発・確認: `cargo test --locked`（Rust 1.87）。
+開発・確認: 最新の安定版 Rust で `cargo +stable test --locked`。依存の解決結果は `Cargo.lock` で管理します。
+
+詳細は [仕様書](SPEC.md) と [エージェント向け作業ルール](AGENTS.md) を参照してください。
