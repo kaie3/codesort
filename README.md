@@ -18,6 +18,35 @@ docker run --rm --network none --user "$(id -u):$(id -g)" \
   codesort:local --list-files
 ```
 
+### 引数の書き方
+
+`codesort:local` がイメージ名です。`--rm` や `--mount` などの **Docker のオプションはイメージ名の前**、`--diff` などの **codesort のオプションと対象パスはイメージ名の後**に書きます。
+
+```text
+docker run [Dockerのオプション] codesort:local [codesortのオプション] [対象パス]
+```
+
+たとえば、`src/main.rs` だけを対象にして差分を見る場合は、次のように書きます。
+
+```sh
+docker run --rm --network none --user "$(id -u):$(id -g)" \
+  --mount "type=bind,src=$PWD,dst=/workspace" \
+  codesort:local --diff src/main.rs
+```
+
+ほかの使い方は、上のコマンドの**最後の行だけ**を差し替えます。
+
+| 最後の行 | 動作 |
+|---|---|
+| `codesort:local --list-files` | プロジェクトの対象ファイルを一覧表示 |
+| `codesort:local --diff` | プロジェクト全体の差分を表示。書き込みなし |
+| `codesort:local --check` | プロジェクト全体を検査。書き込みなし |
+| `codesort:local` | プロジェクト全体を直接書き換え |
+| `codesort:local src/main.rs` | 指定した1ファイルだけを書き換え |
+| `codesort:local --diff --sequences src/main.rs` | 配列なども並べ替え対象に含め、1ファイルの差分だけ表示 |
+
+対象パスはホストの絶対パスではなく、マウントしたプロジェクトのルート（コンテナ内の `/workspace`）からの相対パスで指定します。空白がある場合は `codesort:local --diff "src/my file.py"` のように引用符で囲みます。パスを省略するとプロジェクト全体が対象です。`--list-files`、`--diff`、`--check` は同時に指定できませんが、`--sequences` は `--diff` や `--check` と組み合わせられます。
+
 | 引数 | 動作 |
 |---|---|
 | なし、または `.` | 検出した自作ソースを直接書き換え |
