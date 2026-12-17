@@ -123,3 +123,7 @@ def a_helper():
 開発・確認: 最新の安定版 Rust で `cargo +stable test --locked`。依存の解決結果は `Cargo.lock` で管理します。
 
 詳細は [仕様書](SPEC.md) と [エージェント向け作業ルール](AGENTS.md) を参照してください。
+
+## ライセンス
+
+[MIT](LICENSE)
