@@ -1,6 +1,7 @@
 # codesort
 
 Debian / Ubuntu 向けの構造的コードソーター。Rust と Tree-sitter で Python、Rust、TypeScript / TSX のソースを解析し、同じスコープ内で並べ替えます。一般的なフォーマッターの代替ではなく、インポートや書式をまとめて直すツールでもありません。
+自分用のAI slop
 
 ### 何がソートされるか
 
