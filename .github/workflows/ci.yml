@@ -1,0 +1,28 @@
+name: CI
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.87 --profile minimal
+      - run: cargo +1.87 test --locked
+      - run: docker build -t codesort:ci .
+      - name: Container discovery, diff, write, ownership and idempotence
+        run: |
+          set -eu
+          work="$(mktemp -d)"
+          printf '[project]\nname="fixture"\nversion="0.1.0"\n' > "$work/pyproject.toml"
+          printf 'def zebra():\n    pass\n\ndef alpha():\n    pass\n' > "$work/main.py"
+          run() {
+            docker run --rm --network none --user "$(id -u):$(id -g)" --mount "type=bind,src=$work,dst=/workspace" codesort:ci "$@"
+          }
+          run --list-files | grep 'main.py'
+          run --diff | grep 'def alpha'
+          run
+          grep -m1 '^def ' "$work/main.py" | grep 'alpha'
+          test "$(stat -c '%u:%g' "$work/main.py")" = "$(id -u):$(id -g)"
+          run --check
+
