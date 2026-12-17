@@ -249,3 +249,97 @@ fn typescript_decorator_stays_on_original_method() {
     ok(run(p, &["a.ts"]));
     assert_eq!(fs::read_to_string(p.join("a.ts")).unwrap(), source);
 }
+
+#[cfg(unix)]
+#[test]
+fn write_guards_preserve_permissions_and_reject_readonly_or_special_modes() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    put(p, "pyproject.toml", "[project]\nname = 'fixture'\n");
+    let src = "def z():\n    pass\n\ndef a():\n    pass\n";
+    let f = p.join("script.py");
+    for mode in [0o444, 0o4644] {
+        put(p, "script.py", src);
+        fs::set_permissions(&f, fs::Permissions::from_mode(mode)).unwrap();
+        ok(run(p, &["--diff", "script.py"]));
+        assert_eq!(run(p, &["script.py"]).status.code(), Some(2));
+        assert_eq!(fs::read_to_string(&f).unwrap(), src);
+        // Restore the regular mode for fixture setup on non-root runners.
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    fs::set_permissions(&f, fs::Permissions::from_mode(0o750)).unwrap();
+    ok(run(p, &["script.py"]));
+    assert_eq!(
+        fs::metadata(&f).unwrap().permissions().mode() & 0o777,
+        0o750
+    );
+}
+
+#[test]
+fn hard_links_and_oversized_sources_are_not_modified() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    put(p, "pyproject.toml", "[project]\nname = 'fixture'\n");
+    let src = "def z():\n    pass\n\ndef a():\n    pass\n";
+    put(p, "linked.py", src);
+    fs::hard_link(p.join("linked.py"), p.join("second.py")).unwrap();
+    assert_eq!(run(p, &["linked.py"]).status.code(), Some(2));
+    assert_eq!(fs::read_to_string(p.join("linked.py")).unwrap(), src);
+
+    let big = "#".repeat(4 * 1024 * 1024 + 1);
+    put(p, "large.py", &big);
+    let out = run(p, &["large.py"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("size limit"));
+    assert_eq!(fs::read_to_string(p.join("large.py")).unwrap(), big);
+}
+
+#[test]
+fn selecting_one_file_does_not_process_siblings() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    put(p, "pyproject.toml", "[project]\nname = 'fixture'\n");
+    let before = "def z():\n    pass\n\ndef a():\n    pass\n";
+    put(p, "left/selected.py", before);
+    put(p, "left/sibling.py", before);
+    put(p, "right/sibling.py", before);
+    let list = ok(run(p, &["--list-files", "left/selected.py"]));
+    assert_eq!(
+        String::from_utf8_lossy(&list.stdout).trim(),
+        "left/selected.py"
+    );
+    ok(run(p, &["left/selected.py"]));
+    assert_ne!(
+        fs::read_to_string(p.join("left/selected.py")).unwrap(),
+        before
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("left/sibling.py")).unwrap(),
+        before
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("right/sibling.py")).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn attribute_bearing_source_is_not_replaced() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    put(p, "pyproject.toml", "[project]\nname = 'fixture'\n");
+    let source = "def z():\n    pass\n\ndef a():\n    pass\n";
+    put(p, "annotated.py", source);
+    let file = fs::File::open(p.join("annotated.py")).unwrap();
+    use rustix::fs::{fsetxattr, XattrFlags};
+    match fsetxattr(&file, "user.codesort-fixture", b"keep", XattrFlags::CREATE) {
+        Ok(()) => (),
+        Err(rustix::io::Errno::OPNOTSUPP) => return,
+        Err(e) => panic!("could not set fixture attribute: {e}"),
+    }
+    let result = run(p, &["annotated.py"]);
+    assert_eq!(result.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("extended attributes"));
+    assert_eq!(fs::read_to_string(p.join("annotated.py")).unwrap(), source);
+}

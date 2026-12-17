@@ -7,5 +7,6 @@ RUN cargo build --release --locked
 FROM debian:bookworm-slim
 COPY --from=build /build/target/release/codesort /usr/local/bin/codesort
 WORKDIR /workspace
+USER 65534:65534
 ENTRYPOINT ["/usr/local/bin/codesort"]
 

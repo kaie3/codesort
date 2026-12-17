@@ -140,6 +140,7 @@ dependencies = [
  "clap",
  "globset",
  "ignore",
+ "rustix",
  "serde_json",
  "similar",
  "tempfile",

@@ -4,7 +4,7 @@ Debian / Ubuntu 向けの構造的コードソーター。Rust と Tree-sitter �
 
 ## Dockerで使う
 
-リポジトリのルートで一度ビルドします。ホスト側の Rust は不要です。
+リポジトリのルートで一度ビルドします。ホスト側の Rust は不要です。コンテナは既定で非rootで動作します。以下の例では、書き換え後の所有者が変わらないよう、ホストの自分のUID/GIDを指定します。
 
 ```sh
 docker build --pull -t codesort:local .
@@ -13,7 +13,8 @@ docker build --pull -t codesort:local .
 整理したいプロジェクトのルートに移動します。初回は `--list-files` と `--diff` を使い、Git差分とプロジェクトのテストを確認してください。
 
 ```sh
-docker run --rm --network none --user "$(id -u):$(id -g)" \
+docker run --rm --network none --cap-drop=ALL \
+  --security-opt=no-new-privileges --read-only --user "$(id -u):$(id -g)" \
   --mount "type=bind,src=$PWD,dst=/workspace" \
   codesort:local --list-files
 ```
@@ -29,7 +30,8 @@ docker run [Dockerのオプション] codesort:local [codesortのオプション
 たとえば、`src/main.rs` だけを対象にして差分を見る場合は、次のように書きます。
 
 ```sh
-docker run --rm --network none --user "$(id -u):$(id -g)" \
+docker run --rm --network none --cap-drop=ALL \
+  --security-opt=no-new-privileges --read-only --user "$(id -u):$(id -g)" \
   --mount "type=bind,src=$PWD,dst=/workspace" \
   codesort:local --diff src/main.rs
 ```
@@ -56,6 +58,8 @@ docker run --rm --network none --user "$(id -u):$(id -g)" \
 | `--check` | 書き込みなし。変更ありなら終了コード1、変更なしなら0 |
 | `--sequences` | 対応する単純なリテラル列も並べ替え。順序自体が変わるので明示指定のみ |
 
+確認だけなら bind mount の指定を `dst=/workspace,readonly` にすると、プロジェクト側も読み取り専用にできます。書き換える場合は mount の `readonly` だけを外し、コンテナ側の `--read-only` は残してください。ホーム全体ではなく、対象のプロジェクトだけをマウントしてください。
+
 エラーの終了コードは2です。構文エラーがあるファイルは変更せず、同じ実行の他ファイルは処理されることがあります。
 
 開発コンテナに組み込む場合は、同じアーキテクチャと互換性のある glibc を持つ Debian / Ubuntu ベースに `COPY --from=codesort:local /usr/local/bin/codesort /usr/local/bin/codesort` でコピーできます。ビルダーからローカルイメージが見えない場合は、同じビルド内にコピー元ステージを置いてください。Docker ソケットのマウントは不要です。
@@ -75,7 +79,8 @@ def z_start():
 ```
 
 ```sh
-docker run --rm --network none --user "$(id -u):$(id -g)" \
+docker run --rm --network none --cap-drop=ALL \
+  --security-opt=no-new-privileges --read-only --user "$(id -u):$(id -g)" \
   --mount "type=bind,src=$PWD,dst=/workspace" \
   codesort:local --diff demo.py
 ```
@@ -100,7 +105,7 @@ def a_helper():
 - 順序が観測できる Python 辞書・TypeScript オブジェクトのキー、Rust 構造体の定義順は保持します。任意のマクロの展開・型推論・動的参照の解決は対象外です。クラスやリテラルは、対応している形式に限って処理します。
 - Cargo / npm ワークスペース、Python の一般構成、TypeScript のローカル設定、Git の無視設定などを手掛かりに探索します。外部コード・生成物ではないことを完全に判定する機能や全ビルドバックエンドとの互換性はありません。設定や依存パッケージは実行しません。
 - AST からファイル全体を再生成せず、元のバイト範囲を使って移動し、再パース後に置換します。構文が正しいことは意味の同一性を保証しません。リフレクションや動的な依存を使うコードでは特に差分とテストを確認してください。
-- ファイルは一時ファイル経由で置換します。編集と同時に別のプログラムが同じ対象を書き換えない状態で使ってください。
+- ソースは1ファイル4 MiBまで。シンボリックリンク、ハードリンク、所有者が変わる置換、拡張属性付き、読み取り専用や特殊な権限のソースを上書きしません。同じディレクトリ内の一時ファイル経由で置換します。別のプログラムと同時に同じファイルを編集しないでください。
 
 開発・確認: 最新の安定版 Rust で `cargo +stable test --locked`。依存の解決結果は `Cargo.lock` で管理します。
 

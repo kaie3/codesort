@@ -6,7 +6,9 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - run: rustup toolchain install stable --profile minimal
       - run: cargo +stable test --locked
       - run: docker build --pull -t codesort:ci .
@@ -17,12 +19,18 @@ jobs:
           printf '[project]\nname="fixture"\nversion="0.1.0"\n' > "$work/pyproject.toml"
           printf 'def zebra():\n    pass\n\ndef alpha():\n    pass\n' > "$work/main.py"
           run() {
-            docker run --rm --network none --user "$(id -u):$(id -g)" --mount "type=bind,src=$work,dst=/workspace" codesort:ci "$@"
+            access="$1"
+            shift
+            docker run --rm --network none --cap-drop=ALL \
+              --security-opt=no-new-privileges --read-only \
+              --user "$(id -u):$(id -g)" \
+              --mount "type=bind,src=$work,dst=/workspace${access}" codesort:ci "$@"
           }
-          run --list-files | grep 'main.py'
-          run --diff | grep 'def alpha'
-          run
+          test "$(docker inspect -f '{{.Config.User}}' codesort:ci)" = '65534:65534'
+          run ',readonly' --list-files | grep 'main.py'
+          run ',readonly' --diff | grep 'def alpha'
+          run ''
           grep -m1 '^def ' "$work/main.py" | grep 'alpha'
           test "$(stat -c '%u:%g' "$work/main.py")" = "$(id -u):$(id -g)"
-          run --check
+          run ',readonly' --check
 

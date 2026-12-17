@@ -1,15 +1,10 @@
 mod discovery;
 mod engine;
+mod guard;
 
 use clap::Parser;
 use similar::TextDiff;
-use std::{
-    fs,
-    io::{self, Write},
-    path::{Path, PathBuf},
-    process::ExitCode,
-};
-use tempfile::NamedTempFile;
+use std::{path::PathBuf, process::ExitCode};
 
 #[derive(Parser)]
 #[command(version, about, group(clap::ArgGroup::new("mode").args(["diff","check","list_files"])))]
@@ -30,44 +25,11 @@ struct Args {
     sequences: bool,
 }
 
-fn local_file(path: &Path, root: &Path) -> io::Result<fs::Metadata> {
-    let m = fs::symlink_metadata(path)?;
-    let real = fs::canonicalize(path)?;
-    if !m.is_file() || m.file_type().is_symlink() || !real.starts_with(root) {
-        return Err(io::Error::other("not a regular file inside the project"));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if m.nlink() > 1 {
-            return Err(io::Error::other("hard-linked source; refusing replacement"));
-        }
-    }
-    Ok(m)
-}
-
-fn replace(path: &Path, root: &Path, old: &[u8], new: &[u8]) -> io::Result<()> {
-    let m = local_file(path, root)?;
-    let mut temp =
-        NamedTempFile::new_in(path.parent().ok_or_else(|| io::Error::other("no parent"))?)?;
-    temp.write_all(new)?;
-    temp.as_file().set_permissions(m.permissions())?;
-    temp.as_file().sync_all()?;
-    local_file(path, root)?;
-    if fs::read(path)? != old {
-        return Err(io::Error::other(
-            "file changed during sorting; refusing replacement",
-        ));
-    }
-    temp.persist(path).map_err(|e| e.error)?;
-    Ok(())
-}
-
 fn run(args: Args) -> Result<u8, Box<dyn std::error::Error>> {
     let explicit = args.path.is_some();
     let start = args.path.unwrap_or(std::env::current_dir()?);
     let (root, files, excluded, warnings) = discovery::discover(&start, explicit)?;
-    let root = fs::canonicalize(root)?;
+    let guarded_root = guard::Root::open(&root)?;
     for w in warnings {
         eprintln!("warning: {w}");
     }
@@ -81,12 +43,12 @@ fn run(args: Args) -> Result<u8, Box<dyn std::error::Error>> {
     for file in files {
         let label = file.strip_prefix(&root).unwrap_or(&file).display();
         let result = (|| -> Result<(), Box<dyn std::error::Error>> {
-            local_file(&file, &root)?;
+            let guarded = guarded_root.source(&file)?;
             if args.list_files {
                 println!("{label}");
                 return Ok(());
             }
-            let source = fs::read_to_string(&file)?;
+            let source = guarded.read()?;
             let (output, warnings) = engine::transform(&file, &source, args.sequences)?;
             for w in warnings {
                 eprintln!("warning: {label}: {w}");
@@ -104,7 +66,7 @@ fn run(args: Args) -> Result<u8, Box<dyn std::error::Error>> {
                         .header(&label_a, &label_b)
                 );
             } else if !args.check {
-                replace(&file, &root, source.as_bytes(), output.as_bytes())?;
+                guarded.replace(source.as_bytes(), output.as_bytes())?;
             }
             changed += 1;
             Ok(())

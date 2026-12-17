@@ -1,9 +1,10 @@
+use crate::guard::{read_prefix, read_small};
 use globset::Glob;
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 use ignore::WalkBuilder;
 use serde_json::Value as Json;
 use std::{
     collections::{BTreeSet, HashSet},
-    fs,
     path::{Path, PathBuf},
 };
 use toml::Value;
@@ -48,7 +49,7 @@ fn marker(p: &Path) -> bool {
     .any(|f| p.join(f).is_file())
 }
 fn read_toml(p: &Path) -> Option<Value> {
-    fs::read_to_string(p).ok()?.parse().ok()
+    read_small(p, MAX_CONFIG_BYTES).ok()?.parse().ok()
 }
 fn matches(p: &Path, pattern: &str) -> bool {
     Glob::new(pattern)
@@ -143,7 +144,6 @@ fn jsonc(s: &str) -> Result<Json, serde_json::Error> {
     serde_json::from_slice(&clean)
 }
 fn generated(p: &Path) -> bool {
-    use std::io::Read;
     let name = p.file_name().and_then(|x| x.to_str()).unwrap_or("");
     if name.ends_with(".generated.ts")
         || name.ends_with(".generated.rs")
@@ -151,35 +151,34 @@ fn generated(p: &Path) -> bool {
     {
         return true;
     }
-    let mut b = Vec::new();
-    fs::File::open(p)
-        .and_then(|f| f.take(8192).read_to_end(&mut b))
-        .is_ok()
-        && String::from_utf8_lossy(&b).lines().take(20).any(|l| {
-            let l = l.trim_start();
-            if !l
-                .as_bytes()
-                .first()
-                .is_some_and(|b| matches!(b, b'#' | b'/' | b'*'))
-            {
-                return false;
-            }
-            let l = l.to_ascii_lowercase();
-            [
-                "@generated",
-                "auto-generated",
-                "automatically generated",
-                "code generated",
-                "do not edit",
-            ]
-            .iter()
-            .any(|x| l.contains(x))
-        })
+    let Ok(b) = read_prefix(p, 8192) else {
+        return true;
+    };
+    String::from_utf8_lossy(&b).lines().take(20).any(|l| {
+        let l = l.trim_start();
+        if !l
+            .as_bytes()
+            .first()
+            .is_some_and(|b| matches!(b, b'#' | b'/' | b'*'))
+        {
+            return false;
+        }
+        let l = l.to_ascii_lowercase();
+        [
+            "@generated",
+            "auto-generated",
+            "automatically generated",
+            "code generated",
+            "do not edit",
+        ]
+        .iter()
+        .any(|x| l.contains(x))
+    })
 }
 fn workspace(p: &Path) -> (Vec<String>, Vec<String>) {
     let c = read_toml(&p.join("Cargo.toml"));
     let w = c.as_ref().and_then(|v| v.get("workspace"));
-    let js = fs::read_to_string(p.join("package.json"))
+    let js = read_small(&p.join("package.json"), MAX_CONFIG_BYTES)
         .ok()
         .and_then(|s| jsonc(&s).ok());
     let npm = js.as_ref().and_then(|v| v.get("workspaces"));
@@ -246,7 +245,10 @@ fn ts_config(
         return;
     }
     let dir = p.parent().unwrap_or(root);
-    let Some(cfg) = fs::read_to_string(&p).ok().and_then(|s| jsonc(&s).ok()) else {
+    let Some(cfg) = read_small(&p, MAX_CONFIG_BYTES)
+        .ok()
+        .and_then(|s| jsonc(&s).ok())
+    else {
         warnings.push(format!(
             "cannot read TypeScript config {}; limiting discovery",
             p.display()
@@ -470,9 +472,25 @@ pub fn discover(
         .git_global(false);
     let prefix = root.clone();
     let excluded_patterns = exclude.clone();
+    let selected_file = single.clone();
     walk.filter_entry(move |e| {
         if e.depth() == 0 {
             return true;
+        }
+        if let Some(target) = &selected_file {
+            let is_directory = e.file_type().is_some_and(|t| t.is_dir());
+            if is_directory {
+                if !target.starts_with(e.path()) {
+                    return false;
+                }
+            } else if e.path() != target
+                && !e
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("tsconfig") && n.ends_with(".json"))
+            {
+                return false;
+            }
         }
         let rel = e.path().strip_prefix(&prefix).unwrap_or(e.path());
         !e.file_type().is_some_and(|k| k.is_dir())
