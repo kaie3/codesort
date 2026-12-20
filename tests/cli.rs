@@ -343,3 +343,146 @@ fn attribute_bearing_source_is_not_replaced() {
     assert!(String::from_utf8_lossy(&result.stderr).contains("extended attributes"));
     assert_eq!(fs::read_to_string(p.join("annotated.py")).unwrap(), source);
 }
+
+#[test]
+fn parallel_output_and_errors_follow_file_order() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    put(p, "pyproject.toml", "[project]\n");
+    let src = "def z(): pass\ndef a(): pass\n";
+    for name in ["z.py", "a.py", "c.py", "e.py", "g.py"] {
+        put(p, name, src);
+    }
+    put(p, "b.py", "def broken(\n");
+    for mode in ["--diff", "--check"] {
+        let serial = run(p, &[mode, "-j", "1"]);
+        let parallel = run(p, &[mode, "--jobs", "4"]);
+        assert_eq!(serial.status.code(), Some(2));
+        assert_eq!(serial, parallel);
+        assert!(String::from_utf8_lossy(&parallel.stderr).contains("would change: 5"));
+    }
+    assert_eq!(run(p, &["-j", "0"]).status.code(), Some(2));
+    assert_eq!(fs::read_to_string(p.join("a.py")).unwrap(), src);
+    let out = run(p, &["-j", "2"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("changed: 5"));
+    assert_eq!(fs::read_to_string(p.join("b.py")).unwrap(), "def broken(\n");
+    for name in ["z.py", "a.py", "c.py", "e.py", "g.py"] {
+        assert_eq!(
+            fs::read_to_string(p.join(name)).unwrap(),
+            "def a(): pass\ndef z(): pass\n"
+        );
+    }
+    put(p, "b.py", "pass\n");
+    ok(run(p, &["--check", "-j", "4"]));
+}
+
+#[test]
+fn special_path_never_expands_to_project() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    put(p, "pyproject.toml", "");
+    let src = "def z(): pass\ndef a(): pass\n";
+    put(p, "other.py", src);
+    let _socket = std::os::unix::net::UnixListener::bind(p.join("socket")).unwrap();
+    assert_eq!(run(p, &["socket"]).status.code(), Some(2));
+    assert_eq!(fs::read_to_string(p.join("other.py")).unwrap(), src);
+}
+
+#[test]
+fn unreadable_source_fails_check() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    put(p, "a.py", "pass\n");
+    fs::set_permissions(p.join("a.py"), fs::Permissions::from_mode(0o000)).unwrap();
+    // A privileged runner can still open mode 000.
+    if fs::File::open(p.join("a.py")).is_err() {
+        let out = run(p, &["--check", "a.py"]);
+        assert_eq!(out.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("a.py"));
+    }
+}
+
+#[test]
+fn glob_star_does_not_cross_directories() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    put(p, "tsconfig.json", r#"{"include":["src/*.ts"]}"#);
+    let src = "function z() {}\nfunction a() {}\n";
+    put(p, "src/a.ts", src);
+    put(p, "src/sub/b.ts", src);
+    assert_eq!(ok(run(p, &["--list-files"])).stdout, b"src/a.ts\n");
+    ok(run(p, &[]));
+    assert_eq!(fs::read_to_string(p.join("src/sub/b.ts")).unwrap(), src);
+    ok(run(p, &["--check"]));
+    put(p, "tsconfig.json", r#"{"exclude":["src/*"]}"#);
+    assert!(ok(run(p, &["--list-files"])).stdout.is_empty());
+    put(p, "tsconfig.json", r#"{"include":["src/**/*.ts"]}"#);
+    assert_eq!(run(p, &["--check"]).status.code(), Some(1));
+}
+
+#[test]
+fn preserve_decorated_parameters_attributes_and_normalized_duplicates() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    for (name, src) in [
+        ("a.py", "def K(): return 1\ndef K(): return 2\nprint(K())\n"),
+        (
+            "a.ts",
+            "class C {\n  zebra(@record x: number) {}\n  alpha(@record x: number) {}\n}\n",
+        ),
+        (
+            "a.rs",
+            "#[routes]\n// attached\nimpl Handler {\n    fn zebra() {}\n    fn alpha() {}\n}\n",
+        ),
+    ] {
+        put(p, name, src);
+        ok(run(p, &[name]));
+        assert_eq!(fs::read_to_string(p.join(name)).unwrap(), src);
+        ok(run(p, &["--check", name]));
+    }
+}
+
+#[test]
+fn normalized_references_cycles_and_large_groups() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    put(p, "pyproject.toml", "");
+    let src = "def K(): pass\ndef z(): return K()\n";
+    put(p, "unicode.py", src);
+    ok(run(p, &["unicode.py"]));
+    assert_eq!(
+        fs::read_to_string(p.join("unicode.py")).unwrap(),
+        "def z(): return K()\ndef K(): pass\n"
+    );
+    let mut chain = String::from("def f0000(): return f0001()\n");
+    for i in 1..1024 {
+        chain.push_str(&format!("def f{i:04}(): return f{:04}()\n", i - 1));
+    }
+    put(p, "chain.py", &chain);
+    ok(run(p, &["chain.py"]));
+    let result = fs::read_to_string(p.join("chain.py")).unwrap();
+    assert!(result.starts_with("def f1023()"));
+    assert!(result.ends_with("def f0000(): return f0001()\ndef f0001(): return f0000()\n"));
+    ok(run(p, &["--check", "."]));
+}
+
+#[test]
+fn unadorned_methods_still_sort_and_then_stabilize() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    put(p, "pyproject.toml", "");
+    put(p, "a.ts", "class C {\n  z() {}\n  a() {}\n}\n");
+    put(p, "a.rs", "impl C {\n    fn z() {}\n    fn a() {}\n}\n");
+    ok(run(p, &[]));
+    assert_eq!(
+        fs::read_to_string(p.join("a.ts")).unwrap(),
+        "class C {\n  a() {}\n  z() {}\n}\n"
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("a.rs")).unwrap(),
+        "impl C {\n    fn a() {}\n    fn z() {}\n}\n"
+    );
+    ok(run(p, &["--check"]));
+}
