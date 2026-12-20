@@ -509,3 +509,158 @@ fn nearest_typescript_configs_apply_together() {
     }
     ok(run(root, &["--check"]));
 }
+
+fn assert_sorted(file: &str, input: &str, expected: &str) {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    put(p, "pyproject.toml", "");
+    put(p, file, input);
+    ok(run(p, &[file]));
+    assert_eq!(
+        fs::read_to_string(p.join(file)).unwrap(),
+        expected,
+        "{file}"
+    );
+    ok(run(p, &["--check", file]));
+}
+
+#[test]
+fn comments_travel_with_their_declaration() {
+    for (file, z, a) in [
+        (
+            "a.py",
+            "# Zebra\r\n# Second line\r\ndef z(): pass\r\n",
+            "# Alpha\r\ndef a(): pass\r\n",
+        ),
+        ("a.rs", "/// Zebra\nfn z() {}\n", "/// Alpha\nfn a() {}\n"),
+        (
+            "a.ts",
+            "/** Zebra */\nexport function z() {}\n",
+            "// Alpha\nexport function a() {}\n",
+        ),
+    ] {
+        assert_sorted(file, &format!("{z}\n{a}"), &format!("{a}\n{z}"));
+    }
+    assert_sorted(
+        "a.ts",
+        "class C {\n  // Zebra\n  z() {}\n  // Alpha\n  a() {}\n}\n",
+        "class C {\n  // Alpha\n  a() {}\n  // Zebra\n  z() {}\n}\n",
+    );
+}
+
+#[test]
+fn directives_attributes_and_detached_comments_are_barriers() {
+    for (file,src) in [
+        ("a.py","#!/usr/bin/python3\ndef z(): pass\ndef a(): pass\n"),
+        ("a.py","# File header\n\ndef z(): pass\ndef a(): pass\n"),
+        ("a.ts","// @ts-ignore\nfunction z() {}\nfunction a() {}\n"),
+        ("a.rs","#[test]\n// attached\nfn z() {}\nfn a() {}\n"),
+        ("a.rs","fn z() {} // inline\nfn a() {}\n"),
+        ("a.ts","function z(x: string): string;\n// impl\nfunction z(x: string) {return x}\nfunction a() {}\n"),
+    ] {assert_sorted(file,src,src);}
+}
+
+#[test]
+fn local_names_are_not_sibling_references() {
+    for (file, z, a) in [
+        ("a.py", "def z(a): return a\n", "def a(): pass\n"),
+        (
+            "a.py",
+            "def z():\n    a = 1\n    return a\n",
+            "def a(): pass\n",
+        ),
+        (
+            "a.ts",
+            "export function z(a: number) {return a}\n",
+            "export function a() {}\n",
+        ),
+        (
+            "a.ts",
+            "function z() {const a=1; return a}\n",
+            "function a() {}\n",
+        ),
+        ("a.rs", "fn z(a: u8) -> u8 { a }\n", "fn a() {}\n"),
+        ("a.rs", "fn z() {let a = 1; drop(a);}\n", "fn a() {}\n"),
+    ] {
+        assert_sorted(file, &format!("{z}{a}"), &format!("{a}{z}"));
+    }
+}
+
+#[test]
+fn a_local_binding_does_not_hide_outer_calls() {
+    for (file, a, z) in [
+        ("a.rs", "fn a() -> u8 { 1 }\n", "fn z() {let a = a();}\n"),
+        (
+            "a.ts",
+            "function a() {}\n",
+            "function z() {{const a=1;} a();}\n",
+        ),
+        (
+            "a.py",
+            "def a(): pass\n",
+            "def z():\n    def inner(a): return a\n    a()\n",
+        ),
+    ] {
+        assert_sorted(file, &format!("{a}{z}"), &format!("{z}{a}"));
+    }
+}
+
+#[test]
+fn deeply_nested_expression_is_visited_without_recursion() {
+    let open = "(".repeat(12000);
+    let close = ")".repeat(12000);
+    assert_sorted(
+        "deep.ts",
+        &format!("function a() {{}}\nfunction z() {{return {open}a(){close}}}\n"),
+        &format!("function z() {{return {open}a(){close}}}\nfunction a() {{}}\n"),
+    );
+}
+
+#[test]
+fn first_python_method_keeps_comments_outside_the_block_node() {
+    assert_sorted(
+        "methods.py",
+        "class C:\n    # Zebra\n    def z(self): pass\n    # Alpha\n    def a(self): pass\n",
+        "class C:\n    # Alpha\n    def a(self): pass\n    # Zebra\n    def z(self): pass\n",
+    );
+}
+
+#[test]
+fn deep_cyclic_config_chain_preserves_exclusions() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    put(root, "tsconfig.json", r#"{"extends":"./base0.json"}"#);
+    for i in 0..256 {
+        put(
+            root,
+            &format!("base{i}.json"),
+            &format!(r#"{{"extends":"./base{}.json"}}"#, i + 1),
+        );
+    }
+    put(
+        root,
+        "base256.json",
+        r#"{"extends":"./base0.json","exclude":["skip.ts"]}"#,
+    );
+    let src = "function z() {}\nfunction a() {}\n";
+    put(root, "skip.ts", src);
+    put(root, "ok.ts", src);
+    assert_eq!(ok(run(root, &["--list-files"])).stdout, b"ok.ts\n");
+    ok(run(root, &[]));
+    assert_eq!(fs::read_to_string(root.join("skip.ts")).unwrap(), src);
+    ok(run(root, &["--check"]));
+}
+
+#[test]
+fn self_calls_and_explicit_globals_are_preserved() {
+    assert_sorted(
+        "methods.py",
+        "class C:\n    def a(self): pass\n    def z(self, a): return self.a()\n",
+        "class C:\n    def z(self, a): return self.a()\n    def a(self): pass\n",
+    );
+    assert_sorted(
+        "global.py",
+        "def a(): pass\ndef z():\n    global a\n    a = a()\n",
+        "def z():\n    global a\n    a = a()\ndef a(): pass\n",
+    );
+}

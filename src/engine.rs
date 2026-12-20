@@ -60,15 +60,15 @@ fn simple_ts_method(n: Node<'_>, s: &str) -> bool {
 }
 
 fn declaration<'a>(n: Node<'_>, s: &'a str, lang: Language) -> Option<&'a str> {
+    let n = if n.kind() == "export_statement" {
+        if slice(n, s).trim_start().starts_with("export default") {
+            return None;
+        }
+        n.child_by_field_name("declaration")?
+    } else {
+        n
+    };
     let k = n.kind();
-    if matches!(lang, Language::TypeScript | Language::Tsx)
-        && k == "export_statement"
-        && !slice(n, s).trim_start().starts_with("export default")
-    {
-        return n
-            .child_by_field_name("declaration")
-            .and_then(|inner| declaration(inner, s, lang));
-    }
     let eligible = match lang {
         Language::Python => python_fn(n) || plain_python_class(n),
         Language::Rust => matches!(
@@ -94,68 +94,151 @@ fn declaration<'a>(n: Node<'_>, s: &'a str, lang: Language) -> Option<&'a str> {
 }
 
 fn overload_signature(n: Node<'_>) -> bool {
-    matches!(
-        n.kind(),
-        "function_signature" | "method_signature" | "abstract_method_signature"
-    ) || n.kind() == "export_statement" && nodes(n).into_iter().any(overload_signature)
+    let signature = |n: Node<'_>| {
+        matches!(
+            n.kind(),
+            "function_signature" | "method_signature" | "abstract_method_signature"
+        )
+    };
+    signature(n) || n.kind() == "export_statement" && nodes(n).into_iter().any(signature)
+}
+
+fn indentation(src: &str, start: usize) -> &str {
+    src[..start].rsplit('\n').next().unwrap_or("")
+}
+
+fn movable_comment(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let text = lower.trim();
+    // Leave file headers, region markers and tool directives in place.
+    !text.starts_with("#!")
+        && !text.starts_with("//!")
+        && !text.starts_with("/*!")
+        && !text.starts_with("/// <reference")
+        && ![
+            "copyright",
+            "license",
+            "spdx",
+            "coding:",
+            "coding=",
+            "encoding:",
+            "@ts-",
+            "@flow",
+            "eslint",
+            "prettier",
+            "noqa",
+            "pylint",
+            "type:",
+            "fmt:",
+            "ruff:",
+            "region",
+            "rustfmt",
+            "codesort:",
+            "@file",
+            "@module",
+            "@package",
+            "@preserve",
+            "@jsx",
+            "@vitest",
+        ]
+        .iter()
+        .any(|s| text.contains(s))
+}
+
+// An attached block must occupy consecutive, equally indented lines.
+// Any ambiguous comment or preceding attribute pins the declaration.
+fn attached_start(ns: &[Node<'_>], i: usize, src: &str) -> Option<usize> {
+    let node = ns[i];
+    let indent = indentation(src, node.start_byte());
+    if !indent.trim().is_empty() || !src[node.end_byte()..].split('\n').next()?.trim().is_empty() {
+        return None;
+    }
+    let mut start = node.start_byte();
+    for &prev in ns[..i].iter().rev() {
+        if !standard_comment(prev) {
+            if overload_signature(prev)
+                || matches!(
+                    prev.kind(),
+                    "decorator" | "attribute_item" | "inner_attribute_item"
+                )
+            {
+                return None;
+            }
+            break;
+        }
+        let text = slice(prev, src);
+        let end = prev.start_byte() + text.trim_end_matches(['\r', '\n']).len();
+        let gap = &src[end..start];
+        if indentation(src, prev.start_byte()) != indent
+            || !gap.trim().is_empty()
+            || gap.bytes().filter(|&b| b == b'\n').count() != 1
+            || !movable_comment(text)
+        {
+            return None;
+        }
+        start = prev.start_byte();
+    }
+    Some(start)
+}
+
+struct Declaration<'tree, 'src> {
+    node: Node<'tree>,
+    name: &'src str,
+    start: usize,
+}
+
+fn sort_group(group: &[Declaration<'_, '_>], src: &str, lang: Language, edits: &mut Edits) {
+    if group.len() < 2 {
+        return;
+    }
+    let Some(order) = graph::order(group, src, lang) else {
+        return;
+    };
+    if order.iter().copied().eq(0..group.len()) {
+        return;
+    }
+    let start = group[0].start;
+    let end = group.last().unwrap().node.end_byte();
+    let mut replacement = String::with_capacity(end - start);
+    for (slot, index) in order.into_iter().enumerate() {
+        if slot > 0 {
+            replacement.push_str(&src[group[slot - 1].node.end_byte()..group[slot].start]);
+        }
+        let item = &group[index];
+        replacement.push_str(&src[item.start..item.node.end_byte()]);
+    }
+    edits.push((start, end, replacement));
 }
 
 fn declarations(root: Node<'_>, src: &str, lang: Language, edits: &mut Edits) {
-    let ns = nodes(root);
-    // Only physical standalone declarations; do not detach a preceding comment or attribute.
-    let mut i = 0;
-    while i < ns.len() {
-        let mut j = i;
-        let mut names = Vec::new();
-        while j < ns.len() {
-            let n = ns[j];
-            let lead = src[..n.start_byte()].rsplit('\n').next().unwrap_or("");
-            let tail = src[n.end_byte()..].split('\n').next().unwrap_or("");
-            if !lead.trim().is_empty() || !tail.trim().is_empty() {
-                break;
-            }
-            if j > 0 {
-                let prev = ns[j - 1];
-                if standard_comment(prev)
-                    || overload_signature(prev)
-                    || matches!(
-                        prev.kind(),
-                        "decorator" | "attribute_item" | "inner_attribute_item"
-                    )
-                {
-                    break;
-                }
-            }
-            let Some(name) = declaration(n, src, lang) else {
-                break;
-            };
-            names.push(name);
-            j += 1;
+    // Python places comments before the first method outside the block node.
+    let mut ns = nodes(root);
+    if lang == Language::Python && root.kind() == "block" {
+        let mut leading =
+            std::iter::successors(root.prev_named_sibling(), |n| n.prev_named_sibling())
+                .take_while(|n| standard_comment(*n))
+                .collect::<Vec<_>>();
+        if !leading.is_empty() {
+            leading.reverse();
+            leading.append(&mut ns);
+            ns = leading;
         }
-        if j - i > 1 {
-            let group = &ns[i..j];
-            let Some(permutation) = graph::order(group, &names, src, lang) else {
-                i = j;
-                continue;
-            };
-            if permutation.iter().copied().ne(0..group.len()) {
-                let mut replacement = String::new();
-                for (slot, index) in permutation.into_iter().enumerate() {
-                    if slot > 0 {
-                        replacement
-                            .push_str(&src[group[slot - 1].end_byte()..group[slot].start_byte()]);
-                    }
-                    replacement.push_str(slice(group[index], src));
-                }
-                edits.push((
-                    group[0].start_byte(),
-                    group.last().unwrap().end_byte(),
-                    replacement,
-                ));
-            }
-        }
-        i = j.max(i + 1);
     }
+    let mut group = Vec::new();
+    for (i, &node) in ns.iter().enumerate() {
+        if standard_comment(node) {
+            continue;
+        }
+        if let Some((name, start)) = declaration(node, src, lang)
+            .and_then(|name| attached_start(&ns, i, src).map(|start| (name, start)))
+        {
+            group.push(Declaration { node, name, start });
+        } else {
+            sort_group(&group, src, lang, edits);
+            group.clear();
+        }
+    }
+    sort_group(&group, src, lang, edits);
 }
 
 fn attributed_impl(item: Node<'_>) -> bool {

@@ -55,6 +55,13 @@ pub(super) struct Configs {
 
 impl Configs {
     pub(super) fn load(&mut self, root: &Path, p: &Path) {
+        let mut pending = vec![p.to_path_buf()];
+        while let Some(path) = pending.pop() {
+            self.load_one(root, &path, &mut pending);
+        }
+    }
+
+    fn load_one(&mut self, root: &Path, p: &Path, pending: &mut Vec<PathBuf>) {
         let Ok(p) = p.canonicalize() else { return };
         if !p.starts_with(root) || !self.seen.insert(p.clone()) {
             return;
@@ -117,7 +124,7 @@ impl Configs {
                 } else {
                     PathBuf::from(format!("{}.json", e.display()))
                 };
-                self.load(root, &e);
+                pending.push(e);
             } else {
                 self.warnings.push(format!(
                     "not resolving external TypeScript extends in {}",
@@ -143,7 +150,7 @@ impl Configs {
                         if let Some(parent) = c.parent() {
                             self.refs.insert(parent.to_path_buf());
                         }
-                        self.load(root, &c);
+                        pending.push(c);
                     }
                 }
             }

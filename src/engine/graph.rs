@@ -20,39 +20,125 @@ fn key<'a>(name: &'a str, lang: Language) -> Cow<'a, str> {
     }
 }
 
+// Resolve simple value bindings only. Keep type names and member references
+// independent of locals with the same spelling.
+fn references(
+    root: Node<'_>,
+    src: &str,
+    lang: Language,
+    index: &HashMap<Cow<'_, str>, NodeIndex>,
+) -> HashSet<NodeIndex> {
+    let mut targets = HashSet::new();
+    let mut uses = Vec::new();
+    let mut locals: HashMap<NodeIndex, Vec<std::ops::Range<usize>>> = HashMap::new();
+    let mut globals = HashSet::new();
+    let mut pending = vec![(root, root, root)];
+    while let Some((n, mut function, mut block)) = pending.pop() {
+        match n.kind() {
+            "function_definition"
+            | "function_item"
+            | "function_declaration"
+            | "method_definition"
+            | "arrow_function"
+            | "function_expression"
+            | "lambda"
+            | "closure_expression" => {
+                function = n;
+                block = n;
+            }
+            "block" | "statement_block" | "for_statement" | "for_in_statement" => block = n,
+            "identifier" | "type_identifier" | "property_identifier" | "field_identifier" => {
+                let Some(&target) = index.get(&key(slice(n, src), lang)) else {
+                    continue;
+                };
+                let Some(parent) = n.parent() else { continue };
+                let field = |name| parent.child_by_field_name(name) == Some(n);
+                let binds_function = match parent.kind() {
+                    "parameters" | "lambda_parameters" | "closure_parameters"
+                    | "formal_parameters" => true,
+                    "required_parameter" | "optional_parameter" | "parameter" => field("pattern"),
+                    "arrow_function" => field("parameter"),
+                    "assignment" | "for_statement" => lang == Language::Python && field("left"),
+                    _ => false,
+                };
+                if binds_function {
+                    locals
+                        .entry(target)
+                        .or_default()
+                        .push(function.byte_range());
+                    continue;
+                }
+                match parent.kind() {
+                    "global_statement" => {
+                        globals.insert((function.id(), target));
+                    }
+                    "variable_declarator" if field("name") => {
+                        let scope = if parent
+                            .parent()
+                            .is_some_and(|p| p.kind() == "variable_declaration")
+                        {
+                            function
+                        } else {
+                            block
+                        };
+                        locals.entry(target).or_default().push(scope.byte_range());
+                    }
+                    "let_declaration" if field("pattern") => {
+                        // Rust's initializer can still refer to the outer name.
+                        locals
+                            .entry(target)
+                            .or_default()
+                            .push(parent.end_byte()..block.end_byte());
+                    }
+                    "keyword_argument" if field("name") => {}
+                    "attribute" if field("attribute") => {
+                        targets.insert(target);
+                    }
+                    _ if n.kind() == "identifier" => {
+                        uses.push((target, n.start_byte(), function.id()))
+                    }
+                    _ => {
+                        targets.insert(target);
+                    }
+                }
+                continue;
+            }
+            _ => {}
+        }
+        pending.extend(nodes(n).into_iter().map(|child| (child, function, block)));
+    }
+    for (target, at, owner) in uses {
+        if globals.contains(&(owner, target))
+            || !locals
+                .get(&target)
+                .is_some_and(|ranges| ranges.iter().any(|r| r.contains(&at)))
+        {
+            targets.insert(target);
+        }
+    }
+    targets
+}
+
 // Duplicate bindings must retain their original order, including Python aliases.
 pub(super) fn order(
-    ns: &[Node<'_>],
-    names: &[&str],
+    ns: &[super::Declaration<'_, '_>],
     src: &str,
     lang: Language,
 ) -> Option<Vec<usize>> {
     let mut graph = DiGraph::<_, ()>::new();
     let mut index = HashMap::new();
-    for name in names {
-        let name = key(name, lang);
+    for item in ns {
+        let name = key(item.name, lang);
         if index.insert(name.clone(), graph.add_node(name)).is_some() {
             return None;
         }
     }
     let mut groups = UnionFind::new(ns.len());
-    let mut targets = HashSet::new();
-    for (i, &node) in ns.iter().enumerate() {
-        let mut pending = nodes(node);
-        targets.clear();
-        while let Some(c) = pending.pop() {
-            if matches!(
-                c.kind(),
-                "identifier" | "type_identifier" | "property_identifier" | "field_identifier"
-            ) {
-                if let Some(&j) = index.get(&key(slice(c, src), lang)) {
-                    if i != j.index() && targets.insert(j) {
-                        graph.add_edge(NodeIndex::new(i), j, ());
-                        groups.union(i, j.index());
-                    }
-                }
-            } else {
-                pending.extend(nodes(c));
+    for (i, item) in ns.iter().enumerate() {
+        for j in references(item.node, src, lang, &index) {
+            if i != j.index() {
+                graph.add_edge(NodeIndex::new(i), j, ());
+                groups.union(i, j.index());
             }
         }
     }

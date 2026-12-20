@@ -39,6 +39,26 @@ pub(super) fn collections(
     edits: &mut Edits,
     warnings: &mut Vec<String>,
 ) {
+    let mut pending = vec![n];
+    while let Some(n) = pending.pop() {
+        if lang == Language::Rust && n.kind() == "impl_item" && attributed_impl(n) {
+            continue;
+        }
+        if !sort_collection(n, src, lang, sequences, edits, warnings) {
+            pending.extend(nodes(n).into_iter().rev());
+        }
+    }
+}
+
+// A handled literal contains no nested candidates.
+fn sort_collection(
+    n: Node<'_>,
+    src: &str,
+    lang: Language,
+    sequences: bool,
+    edits: &mut Edits,
+    warnings: &mut Vec<String>,
+) -> bool {
     if matches!(
         (lang, n.kind()),
         (Language::Python, "dictionary") | (Language::TypeScript | Language::Tsx, "object")
@@ -99,7 +119,7 @@ pub(super) fn collections(
                         ));
                     }
                 }
-                return;
+                return true;
             }
         }
     }
@@ -177,14 +197,9 @@ pub(super) fn collections(
                         ));
                     }
                 }
-                return;
+                return true;
             }
         }
     }
-    if lang == Language::Rust && n.kind() == "impl_item" && attributed_impl(n) {
-        return;
-    }
-    for c in nodes(n) {
-        collections(c, src, lang, sequences, edits, warnings);
-    }
+    false
 }
