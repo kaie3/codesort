@@ -33,6 +33,24 @@ docker run --rm --network none --cap-drop=ALL \
   codesort:local --list-files
 ```
 
+### Windows（PowerShell）
+
+Docker Desktop を **Linux コンテナモード**で起動します。まず codesort リポジトリのルートで、上の `docker build --pull -t codesort:local .` を実行します。次に、整理したいプロジェクトのフォルダーに PowerShell で移動し、次を実行します。
+
+```powershell
+$projectPath = (Get-Location).Path
+docker run --rm --network none --cap-drop=ALL `
+  --security-opt=no-new-privileges --read-only `
+  --mount "type=bind,src=$projectPath,dst=/workspace,readonly" `
+  codesort:local --list-files
+```
+
+この例はプロジェクトも読み取り専用でマウントします。差分を見るには最後の行を `codesort:local --diff src/main.rs` に変えます。`src/main.rs` は `/workspace` からの相対パスです。
+
+PowerShell の行継続はバックスラッシュではなくバッククォート（行末に置き、後ろに空白を入れない）です。Linux 向けの `--user "$(id -u):$(id -g)"` は付けず、イメージ既定の非 root ユーザーで実行します。WSL の Bash で、WSL 内の Linux ファイルを扱う場合は、上の Linux 向けの例を使えます。
+
+実際に書き換えるには、マウント指定の `,readonly` と `--diff`（または `--list-files`）を外し、コンテナ側の `--read-only` は残します。Windows 側の共有フォルダーで権限やファイル所有者のチェックにより書き換えが拒否される場合は、WSL 内の Linux ファイルシステムに置いた作業コピーで Linux 向けの例を使ってください。
+
 ### 引数の書き方
 
 `codesort:local` がイメージ名です。`--rm` や `--mount` などの **Docker のオプションはイメージ名の前**、`--diff` などの **codesort のオプションと対象パスはイメージ名の後**に書きます。
