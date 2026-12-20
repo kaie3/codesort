@@ -1,4 +1,5 @@
 use super::{nodes, slice};
+use crate::language::Language;
 use petgraph::{
     algo::kosaraju_scc,
     graph::{DiGraph, NodeIndex},
@@ -11,8 +12,8 @@ use std::{
 use tree_sitter::Node;
 use unicode_normalization::UnicodeNormalization;
 
-fn key<'a>(name: &'a str, lang: &str) -> Cow<'a, str> {
-    if lang == "py" && !name.is_ascii() {
+fn key<'a>(name: &'a str, lang: Language) -> Cow<'a, str> {
+    if lang == Language::Python && !name.is_ascii() {
         Cow::Owned(name.nfkc().collect())
     } else {
         Cow::Borrowed(name)
@@ -20,7 +21,12 @@ fn key<'a>(name: &'a str, lang: &str) -> Cow<'a, str> {
 }
 
 // Duplicate bindings must retain their original order, including Python aliases.
-pub(super) fn order(ns: &[Node<'_>], names: &[&str], src: &str, lang: &str) -> Option<Vec<usize>> {
+pub(super) fn order(
+    ns: &[Node<'_>],
+    names: &[&str],
+    src: &str,
+    lang: Language,
+) -> Option<Vec<usize>> {
     let mut graph = DiGraph::<_, ()>::new();
     let mut index = HashMap::new();
     for name in names {

@@ -1,4 +1,6 @@
+use super::Edits;
 use super::{attributed_impl, nodes, slice};
+use crate::language::Language;
 use tree_sitter::Node;
 fn natural(mut a: &str, mut b: &str) -> std::cmp::Ordering {
     use std::cmp::Ordering::*;
@@ -32,21 +34,21 @@ fn natural(mut a: &str, mut b: &str) -> std::cmp::Ordering {
 pub(super) fn collections(
     n: Node<'_>,
     src: &str,
-    lang: &str,
+    lang: Language,
     sequences: bool,
-    edits: &mut Vec<(usize, usize, String)>,
+    edits: &mut Edits,
     warnings: &mut Vec<String>,
 ) {
     if matches!(
         (lang, n.kind()),
-        ("py", "dictionary") | ("ts" | "tsx", "object")
+        (Language::Python, "dictionary") | (Language::TypeScript | Language::Tsx, "object")
     ) {
         warnings.push(format!(
             "line {}: preserves observable dict/object insertion order",
             n.start_position().row + 1
         ));
     }
-    if lang == "rs" && n.kind() == "field_initializer_list" {
+    if lang == Language::Rust && n.kind() == "field_initializer_list" {
         let ns = nodes(n);
         let keys: Option<Vec<_>> = ns
             .iter()
@@ -101,13 +103,13 @@ pub(super) fn collections(
             }
         }
     }
-    let handle = matches!((lang, n.kind()), ("py", "set"))
+    let handle = matches!((lang, n.kind()), (Language::Python, "set"))
         || sequences
             && matches!(
                 (lang, n.kind()),
-                ("py", "list" | "tuple")
-                    | ("rs", "array_expression" | "tuple_expression")
-                    | ("ts" | "tsx", "array")
+                (Language::Python, "list" | "tuple")
+                    | (Language::Rust, "array_expression" | "tuple_expression")
+                    | (Language::TypeScript | Language::Tsx, "array")
             );
     if handle {
         let ns = nodes(n);
@@ -157,7 +159,10 @@ pub(super) fn collections(
                         &keys[j][1..keys[j].len() - 1],
                     ),
                 });
-                if lang == "py" && n.kind() == "set" && sorted.iter().copied().ne(0..ns.len()) {
+                if lang == Language::Python
+                    && n.kind() == "set"
+                    && sorted.iter().copied().ne(0..ns.len())
+                {
                     warnings.push(format!(
                         "line {}: set iteration order may change",
                         n.start_position().row + 1
@@ -176,7 +181,7 @@ pub(super) fn collections(
             }
         }
     }
-    if lang == "rs" && n.kind() == "impl_item" && attributed_impl(n) {
+    if lang == Language::Rust && n.kind() == "impl_item" && attributed_impl(n) {
         return;
     }
     for c in nodes(n) {

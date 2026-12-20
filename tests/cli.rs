@@ -486,3 +486,26 @@ fn unadorned_methods_still_sort_and_then_stabilize() {
     );
     ok(run(p, &["--check"]));
 }
+
+#[test]
+fn nearest_typescript_configs_apply_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    put(
+        root,
+        "tsconfig.json",
+        r#"{"include":["app/**"],"references":[{"path":"lib"}]}"#,
+    );
+    put(root, "lib/tsconfig.json", r#"{"include":["*.ts"]}"#);
+    put(root, "lib/tsconfig.test.json", r#"{"exclude":["skip.ts"]}"#);
+    let source = "function z() {}\nfunction a() {}\n";
+    for file in ["lib/ok.ts", "lib/skip.ts", "lib/sub/deep.ts", "other.ts"] {
+        put(root, file, source);
+    }
+    assert_eq!(ok(run(root, &["--list-files"])).stdout, b"lib/ok.ts\n");
+    ok(run(root, &[]));
+    for file in ["lib/skip.ts", "lib/sub/deep.ts", "other.ts"] {
+        assert_eq!(fs::read_to_string(root.join(file)).unwrap(), source);
+    }
+    ok(run(root, &["--check"]));
+}

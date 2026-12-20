@@ -1,6 +1,8 @@
 mod discovery;
 mod engine;
 mod guard;
+mod language;
+mod workers;
 
 use clap::Parser;
 use similar::TextDiff;
@@ -8,8 +10,6 @@ use std::{
     num::NonZeroUsize,
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::mpsc,
-    thread,
 };
 
 #[derive(Parser)]
@@ -50,6 +50,7 @@ fn process_file(
     report: &mut Report,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let guarded = root.source(file)?;
+
     if args.list_files {
         report.stdout = format!("{}\n", label.display());
         return Ok(());
@@ -74,14 +75,13 @@ fn process_file(
 }
 
 fn run(args: Args) -> Result<u8, Box<dyn std::error::Error>> {
-    let explicit = args.path.is_some();
-    let start = args.path.clone().unwrap_or(std::env::current_dir()?);
+    let start = args.path.as_deref().unwrap_or(Path::new("."));
     let discovery::Discovery {
         root,
         files,
         excluded,
         warnings,
-    } = discovery::discover(&start, explicit)?;
+    } = discovery::discover(start, args.path.is_some())?;
     let guarded_root = guard::Root::open(&root)?;
     for w in warnings {
         eprintln!("warning: {w}");
@@ -93,7 +93,7 @@ fn run(args: Args) -> Result<u8, Box<dyn std::error::Error>> {
     );
     let mut errors = false;
     let mut changed = 0usize;
-    let process = |file: &PathBuf| {
+    let process = |file: &Path| {
         let label = file.strip_prefix(&root).unwrap_or(file);
         let mut report = Report::default();
         if let Err(e) = process_file(&args, &guarded_root, file, label, &mut report) {
@@ -101,7 +101,7 @@ fn run(args: Args) -> Result<u8, Box<dyn std::error::Error>> {
         }
         report
     };
-    let mut emit = |file: &PathBuf, report: Report| {
+    let emit = |file: &Path, report: Report| {
         let label = file.strip_prefix(&root).unwrap_or(file).display();
         for w in report.warnings {
             eprintln!("warning: {label}: {w}");
@@ -115,53 +115,19 @@ fn run(args: Args) -> Result<u8, Box<dyn std::error::Error>> {
             eprintln!("error: {label}: {e}");
         }
     };
-    let jobs = args
-        .jobs
-        .map(NonZeroUsize::get)
-        .unwrap_or_else(|| {
-            thread::available_parallelism()
-                .map_or(1, NonZeroUsize::get)
-                .min(4)
-        })
-        .min(files.len());
-    if jobs <= 1 || args.list_files {
-        for file in &files {
-            emit(file, process(file));
-        }
+    let jobs = if args.list_files {
+        Some(NonZeroUsize::MIN)
     } else {
-        thread::scope(|scope| -> std::io::Result<()> {
-            // Round-robin assignment keeps output ordered with at most one pending report per worker.
-            let mut receivers = Vec::with_capacity(jobs);
-            for offset in 0..jobs {
-                let (tx, rx) = mpsc::sync_channel(0);
-                receivers.push(rx);
-                let assigned = files.iter().skip(offset).step_by(jobs);
-                thread::Builder::new()
-                    .stack_size(8 * 1024 * 1024)
-                    .spawn_scoped(scope, move || {
-                        for file in assigned {
-                            if tx.send(process(file)).is_err() {
-                                break;
-                            }
-                        }
-                    })?;
-            }
-            for (i, file) in files.iter().enumerate() {
-                let report = receivers[i % jobs].recv().map_err(std::io::Error::other)?;
-                emit(file, report);
-            }
-            Ok(())
-        })?;
-    }
+        args.jobs
+    };
+    workers::run(&files, jobs, process, emit)?;
     if !args.list_files {
-        eprintln!(
-            "{}: {changed}",
-            if args.diff || args.check {
-                "would change"
-            } else {
-                "changed"
-            }
-        );
+        let action = if args.diff || args.check {
+            "would change"
+        } else {
+            "changed"
+        };
+        eprintln!("{action}: {changed}");
     }
     Ok(if errors {
         2

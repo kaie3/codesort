@@ -3,10 +3,7 @@ use globset::GlobBuilder;
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 use ignore::WalkBuilder;
 use serde_json::Value as Json;
-use std::{
-    collections::{BTreeSet, HashSet},
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 use toml::Value;
 const SKIP: &[&str] = &[
     "node_modules",
@@ -32,11 +29,20 @@ const SKIP: &[&str] = &[
     "gen",
 ];
 fn supported(p: &Path) -> bool {
-    matches!(
-        p.extension().and_then(|x| x.to_str()),
-        Some("py" | "pyi" | "rs" | "ts" | "tsx" | "mts" | "cts")
-    )
+    crate::language::Language::from_path(p).is_some()
 }
+
+fn is_tsconfig(p: &Path) -> bool {
+    p.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("tsconfig") && n.ends_with(".json"))
+}
+
+fn skipped(p: &Path) -> bool {
+    p.components()
+        .any(|c| c.as_os_str().to_str().is_some_and(|s| SKIP.contains(&s)))
+}
+
 fn marker(p: &Path) -> bool {
     [
         "Cargo.toml",
@@ -74,7 +80,7 @@ mod cargo;
 mod jsonc;
 mod typescript;
 use jsonc::jsonc;
-use typescript::ts_config;
+
 fn generated(p: &Path) -> Result<bool, String> {
     let name = p.file_name().and_then(|x| x.to_str()).unwrap_or("");
     if name.ends_with(".generated.ts")
@@ -179,6 +185,34 @@ fn project_root(start: &Path, explicit: bool) -> Result<PathBuf, String> {
     .ok_or("no safe project root; provide an explicit project path".into())
 }
 
+fn entries(root: &Path, single: Option<PathBuf>, exclude: &[String]) -> ignore::Walk {
+    let mut walk = WalkBuilder::new(root);
+    walk.hidden(false)
+        .require_git(false)
+        .follow_links(false)
+        .parents(false)
+        .git_global(false);
+    let root = root.to_path_buf();
+    let exclude = exclude.to_vec();
+    walk.filter_entry(move |e| {
+        if e.depth() == 0 {
+            return true;
+        }
+        let path = e.path();
+        if !e.file_type().is_some_and(|t| t.is_dir()) {
+            return single
+                .as_ref()
+                .is_none_or(|target| path == target || is_tsconfig(path));
+        }
+        let rel = path.strip_prefix(&root).unwrap_or(path);
+        single.as_ref().is_none_or(|file| file.starts_with(path))
+            && !skipped(rel)
+            && !exclude.iter().any(|pattern| matches(rel, pattern))
+            && !path.join(".git").exists()
+    });
+    walk.build()
+}
+
 pub struct Discovery {
     pub root: PathBuf,
     pub files: Vec<PathBuf>,
@@ -222,10 +256,7 @@ pub fn discover(start: &Path, explicit: bool) -> Result<Discovery, String> {
     } else {
         start
     };
-    if start
-        .components()
-        .any(|c| c.as_os_str().to_str().is_some_and(|s| SKIP.contains(&s)))
-    {
+    if skipped(&start) {
         return Ok(Discovery {
             root: start,
             files: Vec::new(),
@@ -235,99 +266,43 @@ pub fn discover(start: &Path, explicit: bool) -> Result<Discovery, String> {
     }
     let root = project_root(&start, explicit)?;
     let (members, exclude) = workspace(&root);
-    let mut outputs = cargo::outputs(&root, &members);
-    let mut refs = BTreeSet::new();
-    let mut warnings = Vec::new();
-    let mut configs = HashSet::new();
-    let mut scopes = Vec::new();
-    let mut paths = Vec::new();
+    let mut ts = typescript::Configs::default();
+    let cargo_outputs = cargo::outputs(&root, &members);
+    let mut candidates = Vec::new();
     let mut rejected = 0;
-    let mut walk = WalkBuilder::new(&root);
-    walk.hidden(false)
-        .require_git(false)
-        .follow_links(false)
-        .parents(false)
-        .git_global(false);
-    let prefix = root.clone();
-    let excluded_patterns = exclude.clone();
-    let selected_file = single.clone();
-    walk.filter_entry(move |e| {
-        if e.depth() == 0 {
-            return true;
-        }
-        if let Some(target) = &selected_file {
-            let is_directory = e.file_type().is_some_and(|t| t.is_dir());
-            if is_directory {
-                if !target.starts_with(e.path()) {
-                    return false;
-                }
-            } else if e.path() != target
-                && !e
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|n| n.starts_with("tsconfig") && n.ends_with(".json"))
-            {
-                return false;
-            }
-        }
-        let rel = e.path().strip_prefix(&prefix).unwrap_or(e.path());
-        !e.file_type().is_some_and(|k| k.is_dir())
-            || !(e.file_name().to_str().is_some_and(|n| SKIP.contains(&n))
-                || excluded_patterns.iter().any(|p| matches(rel, p))
-                || e.path().join(".git").exists())
-    });
-
-    for entry in walk.build() {
+    for entry in entries(&root, single.clone(), &exclude) {
         let e = entry.map_err(|err| err.to_string())?;
         if e.depth() == 0 {
             continue;
         }
         let p = e.path();
+        let Some(kind) = e.file_type() else {
+            continue;
+        };
+        if !kind.is_file() && !kind.is_symlink() {
+            continue;
+        }
         let rel = p.strip_prefix(&root).unwrap_or(p);
-        if exclude.iter().any(|s| matches(rel, s))
-            || p.components()
-                .skip(root.components().count())
-                .any(|c| c.as_os_str().to_str().is_some_and(|s| SKIP.contains(&s)))
-        {
-            if supported(p) && e.file_type().is_some_and(|t| t.is_file()) {
-                rejected += 1;
-            }
-            continue;
-        }
-        if e.file_type().is_some_and(|t| t.is_dir()) {
-            continue;
-        }
-        if e.file_type().is_some_and(|t| t.is_symlink()) {
+        if skipped(rel) || exclude.iter().any(|pattern| matches(rel, pattern)) {
+            rejected += usize::from(kind.is_file() && supported(p));
+        } else if kind.is_symlink() {
             rejected += usize::from(supported(p));
-            continue;
-        }
-        if !e.file_type().is_some_and(|t| t.is_file()) {
-            continue;
-        }
-        if e.file_name()
-            .to_str()
-            .is_some_and(|n| n.starts_with("tsconfig") && n.ends_with(".json"))
-        {
-            ts_config(
-                &root,
-                p,
-                &mut configs,
-                &mut outputs,
-                &mut refs,
-                &mut scopes,
-                &mut warnings,
-            );
-        }
-        if supported(p) {
-            paths.push(p.to_path_buf());
+        } else if is_tsconfig(p) {
+            ts.load(&root, p);
+        } else if supported(p) {
+            candidates.push(p.to_path_buf());
         }
     }
 
-    let candidates = std::mem::take(&mut paths);
+    // Configs can appear after their sources in the directory walk.
+    let mut paths = Vec::new();
     for candidate in candidates {
         let p = candidate.as_path();
-        let allowed = typescript::allowed(p, &root, &scopes)
-            && !outputs.iter().any(|x| p.starts_with(x))
+        let allowed = ts.allowed(p, &root)
+            && !cargo_outputs
+                .iter()
+                .chain(&ts.outputs)
+                .any(|x| p.starts_with(x))
             && p.parent()
                 .into_iter()
                 .flat_map(Path::ancestors)
@@ -337,7 +312,7 @@ pub fn discover(start: &Path, explicit: bool) -> Result<Discovery, String> {
                         return false;
                     }
                     let rel = a.strip_prefix(&root).unwrap_or(a);
-                    !marker(a) || refs.contains(a) || members.iter().any(|s| matches(rel, s))
+                    !marker(a) || ts.refs.contains(a) || members.iter().any(|s| matches(rel, s))
                 })
             && !generated(p)?;
         if allowed {
@@ -347,8 +322,8 @@ pub fn discover(start: &Path, explicit: bool) -> Result<Discovery, String> {
         }
     }
 
+    let mut warnings = ts.warnings;
     if let Some(file) = single {
-        paths.retain(|p| *p == file);
         if paths.is_empty() {
             warnings.push(format!(
                 "explicit file outside source scope: {}",

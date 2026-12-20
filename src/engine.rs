@@ -1,3 +1,4 @@
+use crate::language::Language;
 mod collections;
 mod graph;
 
@@ -58,9 +59,9 @@ fn simple_ts_method(n: Node<'_>, s: &str) -> bool {
             .any(|w| matches!(w, "get" | "set" | "static"))
 }
 
-fn declaration<'a>(n: Node<'_>, s: &'a str, lang: &str) -> Option<&'a str> {
+fn declaration<'a>(n: Node<'_>, s: &'a str, lang: Language) -> Option<&'a str> {
     let k = n.kind();
-    if matches!(lang, "ts" | "tsx")
+    if matches!(lang, Language::TypeScript | Language::Tsx)
         && k == "export_statement"
         && !slice(n, s).trim_start().starts_with("export default")
     {
@@ -69,8 +70,8 @@ fn declaration<'a>(n: Node<'_>, s: &'a str, lang: &str) -> Option<&'a str> {
             .and_then(|inner| declaration(inner, s, lang));
     }
     let eligible = match lang {
-        "py" => python_fn(n) || plain_python_class(n),
-        "rs" => matches!(
+        Language::Python => python_fn(n) || plain_python_class(n),
+        Language::Rust => matches!(
             k,
             "function_item" | "struct_item" | "type_item" | "trait_item"
         ),
@@ -99,7 +100,7 @@ fn overload_signature(n: Node<'_>) -> bool {
     ) || n.kind() == "export_statement" && nodes(n).into_iter().any(overload_signature)
 }
 
-fn declarations(root: Node<'_>, src: &str, lang: &str, edits: &mut Vec<(usize, usize, String)>) {
+fn declarations(root: Node<'_>, src: &str, lang: Language, edits: &mut Edits) {
     let ns = nodes(root);
     // Only physical standalone declarations; do not detach a preceding comment or attribute.
     let mut i = 0;
@@ -113,23 +114,17 @@ fn declarations(root: Node<'_>, src: &str, lang: &str, edits: &mut Vec<(usize, u
             if !lead.trim().is_empty() || !tail.trim().is_empty() {
                 break;
             }
-            if j > 0 && (overload_signature(ns[j - 1]) || ns[j - 1].kind() == "decorator") {
-                break;
-            }
-            if j > 0
-                && matches!(
-                    ns[j - 1].kind(),
-                    "comment"
-                        | "line_comment"
-                        | "block_comment"
-                        | "attribute_item"
-                        | "inner_attribute_item"
-                        | "function_signature"
-                        | "method_signature"
-                        | "abstract_method_signature"
-                )
-            {
-                break;
+            if j > 0 {
+                let prev = ns[j - 1];
+                if standard_comment(prev)
+                    || overload_signature(prev)
+                    || matches!(
+                        prev.kind(),
+                        "decorator" | "attribute_item" | "inner_attribute_item"
+                    )
+                {
+                    break;
+                }
             }
             let Some(name) = declaration(n, src, lang) else {
                 break;
@@ -181,13 +176,49 @@ fn attributed_impl(item: Node<'_>) -> bool {
     false
 }
 
-fn apply(mut out: String, mut edits: Vec<(usize, usize, String)>) -> String {
-    edits.sort_by_key(|e| e.0);
+type Edits = Vec<(usize, usize, String)>;
 
-    for (a, b, s) in edits.into_iter().rev() {
-        out.replace_range(a..b, &s);
+struct Document {
+    source: String,
+    parser: Parser,
+    tree: tree_sitter::Tree,
+}
+
+impl Document {
+    fn parse(lang: Language, input: &str) -> Result<Self, String> {
+        let mut parser = Parser::new();
+        parser
+            .set_language(&lang.grammar())
+            .map_err(|e| e.to_string())?;
+        let tree = parser.parse(input, None).ok_or("failed to parse input")?;
+        if tree.root_node().has_error() {
+            return Err("input contains syntax errors".into());
+        }
+        Ok(Self {
+            parser,
+            tree,
+            source: input.to_owned(),
+        })
     }
-    out
+
+    // Apply from the end so all byte offsets stay valid until the next parse.
+    fn apply(&mut self, edits: &mut Edits, stage: &str, invalid: &str) -> Result<bool, String> {
+        if edits.is_empty() {
+            return Ok(false);
+        }
+        edits.sort_by_key(|e| e.0);
+        for (a, b, text) in edits.drain(..).rev() {
+            self.source.replace_range(a..b, &text);
+        }
+        self.tree = self
+            .parser
+            .parse(&self.source, None)
+            .ok_or_else(|| format!("failed to reparse {stage}"))?;
+        if self.tree.root_node().has_error() {
+            return Err(invalid.into());
+        }
+        Ok(true)
+    }
 }
 
 pub fn transform(
@@ -195,58 +226,34 @@ pub fn transform(
     input: &str,
     sequences: bool,
 ) -> Result<(String, Vec<String>), String> {
-    let ext = path.extension().and_then(|a| a.to_str()).unwrap_or("");
-    let lang = match ext {
-        "mts" | "cts" => "ts",
-        "pyi" => "py",
-        e => e,
-    };
-    let grammar = match lang {
-        "py" => tree_sitter_python::LANGUAGE,
-        "rs" => tree_sitter_rust::LANGUAGE,
-        "ts" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
-        "tsx" => tree_sitter_typescript::LANGUAGE_TSX,
-        _ => return Err("unsupported extension".into()),
-    };
-    let mut p = Parser::new();
-    p.set_language(&grammar.into()).map_err(|e| e.to_string())?;
-    let mut t = p.parse(input, None).ok_or("failed to parse input")?;
-    if t.root_node().has_error() {
-        return Err("input contains syntax errors".into());
-    }
+    let lang = Language::from_path(path).ok_or("unsupported extension")?;
+    let mut doc = Document::parse(lang, input)?;
     let mut warnings = Vec::new();
     let mut edits = Vec::new();
     collections(
-        t.root_node(),
+        doc.tree.root_node(),
         input,
         lang,
         sequences,
         &mut edits,
         &mut warnings,
     );
-    let mut mid = input.to_owned();
-    if !edits.is_empty() {
-        mid = apply(mid, std::mem::take(&mut edits));
-        t = p.parse(&mid, None).ok_or("failed to reparse collections")?;
-        if t.root_node().has_error() {
-            return Err("collection edits produce syntax errors".into());
-        }
-    }
-    declarations(t.root_node(), &mid, lang, &mut edits);
-    let outer_changed = !edits.is_empty();
-    if outer_changed {
-        mid = apply(mid, std::mem::take(&mut edits));
-        t = p
-            .parse(&mid, None)
-            .ok_or("failed to reparse declarations")?;
-        if t.root_node().has_error() {
-            return Err("declaration edits produce syntax errors".into());
-        }
-    }
-    for item in nodes(t.root_node()) {
+    doc.apply(
+        &mut edits,
+        "collections",
+        "collection edits produce syntax errors",
+    )?;
+
+    declarations(doc.tree.root_node(), &doc.source, lang, &mut edits);
+    let outer_changed = doc.apply(
+        &mut edits,
+        "declarations",
+        "declaration edits produce syntax errors",
+    )?;
+    for item in nodes(doc.tree.root_node()) {
         let is_class = match lang {
-            "rs" => item.kind() == "impl_item" && !attributed_impl(item),
-            "py" => plain_python_class(item),
+            Language::Rust => item.kind() == "impl_item" && !attributed_impl(item),
+            Language::Python => plain_python_class(item),
             _ => {
                 item.kind() == "class_declaration"
                     && !nodes(item).iter().any(|n| n.kind() == "decorator")
@@ -254,23 +261,13 @@ pub fn transform(
         };
         if is_class {
             if let Some(body) = item.child_by_field_name("body") {
-                declarations(body, &mid, lang, &mut edits);
+                declarations(body, &doc.source, lang, &mut edits);
             }
         }
     }
     if outer_changed || !edits.is_empty() {
         warnings.push("declaration order relies on static references; review reflection and dynamic dependencies".into());
     }
-    if edits.is_empty() {
-        return Ok((mid, warnings));
-    }
-    let out = apply(mid, edits);
-    if p.parse(&out, None)
-        .ok_or("failed to reparse output")?
-        .root_node()
-        .has_error()
-    {
-        return Err("edits produce syntax errors".into());
-    }
-    Ok((out, warnings))
+    doc.apply(&mut edits, "output", "edits produce syntax errors")?;
+    Ok((doc.source, warnings))
 }
